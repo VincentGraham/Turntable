@@ -1,5 +1,3 @@
-
-
 // ============================================================
 // File: FocusRail.ino  (Nano — Rail Executor)
 // Role: Execute primitives from R4 over RS485, report status.
@@ -55,15 +53,14 @@ enum class FRState : uint8_t { IDLE,
                                SHOT,
                                HOME,
                                BACKOFF,
+                               APPROACH,
                                ERR };
 static FRState st = FRState::IDLE;
 static long railPos = 0;
 static int lastErr = 0;
 static uint32_t untilMs = 0;
 
-static inline void enaOut(bool en) {
-  digitalWrite(FR_PIN_ENA, (ENA_ACTIVE_HIGH ? (en ? HIGH : LOW) : (en ? LOW : HIGH)));
-}
+// ENA pin now handled by AccelStepper
 static inline void setDirClose(bool close) {
   digitalWrite(FR_PIN_DIR, close ? (DIR_CLOSE_HIGH ? HIGH : LOW) : (DIR_CLOSE_HIGH ? LOW : HIGH));
 }
@@ -82,6 +79,7 @@ static void replyST() {
                                                 : st == FRState::SHOT    ? "SHOT"
                                                 : st == FRState::HOME    ? "HOME"
                                                 : st == FRState::BACKOFF ? "BACKOFF"
+                                                : st == FRState::APPROACH ? "APPROACH"
                                                                          : "ERR");
   char b[48];
   snprintf(b, sizeof(b), "F!ST,%s,%ld,%d", s, railPos, lastErr);
@@ -112,7 +110,6 @@ static int parseSLong(const char* p, long* out) {
 }
 
 static void cmdMove(long steps) {
-  enaOut(true);
   setDirClose(steps >= 0);
   rail.move(steps);
   st = FRState::MOV;
@@ -131,8 +128,8 @@ static void cmdShot(uint16_t ms) {
   replyST();
 }
 static void cmdHome() {
-  enaOut(true);
   if (sensorClose()) {
+    // If already at sensor, back off first
     rail.move(-HOME_BACKOFF_STEPS);
     st = FRState::BACKOFF;
     replyST();
@@ -191,7 +188,7 @@ static void handleLine(const char* ln) {
 static void stepState() {
   switch (st) {
     case FRState::IDLE:
-      enaOut(false);  // Disable motor when idle
+      // Motor always enabled for accuracy
       break;
 
     case FRState::MOV:
@@ -213,31 +210,42 @@ static void stepState() {
       }
       break;
 
-    // --- MODIFIED HOME STATE ---
     case FRState::HOME:
-      enaOut(true);  // Ensure motor is enabled
-
       // If the sensor is hit, stop moving and transition to BACKOFF
       if (sensorClose()) {
-        rail.stop();  // Stop the constant speed move
+        rail.stop();
         rail.move(-HOME_BACKOFF_STEPS);
         st = FRState::BACKOFF;
         replyST();
       } else {
-        // If sensor is not yet hit, just keep running the motor at constant speed
         rail.runSpeed();
       }
       break;
 
     case FRState::BACKOFF:
-      enaOut(true);  // Ensure motor is enabled
       rail.run();
       if (rail.distanceToGo() == 0) {
+        // After backing off, approach slowly until sensor triggers
+        rail.setMaxSpeed(200); // slow speed
+        rail.setAcceleration(100);
+        setDirClose(true);
+        rail.setSpeed(+200);
+        st = FRState::APPROACH;
+        replyST();
+      }
+      break;
+
+    case FRState::APPROACH:
+      // Slow approach to sensor
+      if (sensorClose()) {
+        rail.stop();
         rail.setCurrentPosition(0);
         railPos = 0;
         rail.setMaxSpeed(MAX_SPEED);
         rail.setAcceleration(ACCEL);
         enterIdleState();
+      } else {
+        rail.runSpeed();
       }
       break;
 
@@ -249,12 +257,15 @@ void setup() {
   pinMode(RS485_DE_RE, OUTPUT);
   rs485RxOn();
   Serial.begin(RS485_BAUD);
-  pinMode(FR_PIN_ENA, OUTPUT);
-  enaOut(false);
   pinMode(FR_PIN_SHU, OUTPUT);
   digitalWrite(FR_PIN_SHU, LOW);
   pinMode(FR_PIN_FAR, INPUT_PULLUP);
   pinMode(FR_PIN_CLS, INPUT_PULLUP);
+  rail.setEnablePin(FR_PIN_ENA);
+  rail.setPinsInverted(false, false, !ENA_ACTIVE_HIGH);
+  rail.enableOutputs();
+  delay(50);
+  rail.setMinPulseWidth(3);
   rail.setMaxSpeed(MAX_SPEED);
   rail.setAcceleration(ACCEL);
   setDirClose(true);
